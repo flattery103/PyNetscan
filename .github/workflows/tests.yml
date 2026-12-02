@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      # setup-uv provides every matrix version, including Python 3.9, which
+      # actions/setup-python no longer ships for the current Ubuntu runner.
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
+      - name: Install test dependencies
+        run: uv pip install pytest
+      - name: Compile
+        run: python -m py_compile netscan.py
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Build package
+        if: matrix.python-version == '3.13'
+        run: |
+          uv pip install build
+          python -m build

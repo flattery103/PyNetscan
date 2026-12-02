@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pynetscan"
+dynamic = ["version"]
+description = "Standalone Linux network scanner with an interactive terminal interface"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "flattery103" }]
+keywords = ["network", "scanner", "arp", "port-scan", "tui", "inventory"]
+classifiers = [
+    "Environment :: Console :: Curses",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Networking :: Monitoring",
+]
+
+[project.optional-dependencies]
+mdns = ["zeroconf"]
+test = ["pytest"]
+
+[project.scripts]
+netscan = "netscan:cli"
+
+[project.urls]
+Homepage = "https://github.com/flattery103/PyNetscan"
+
+[tool.setuptools]
+py-modules = ["netscan"]
+
+[tool.setuptools.dynamic]
+version = { attr = "netscan.VERSION" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
