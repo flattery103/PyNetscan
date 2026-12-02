@@ -2,13 +2,13 @@
 
 A standalone Linux network scanner with an interactive terminal interface, written in Python.
 
-**Version: 2.2.0**
+**Version: 2.3.0**
 
 PyNetScan discovers devices, scans TCP ports, optionally probes UDP services, identifies hostnames and manufacturers, collects basic service information, and displays the results in a searchable TUI.
 
 Download one `netscan.py` file and run it. No application installation, database, or background service is required. Python, the Linux networking tools, and an interactive terminal are still needed.
 
-This README describes the behavior of [netscan.py](netscan.py) in version 2.2.0. Run `python3 netscan.py --help` to view the options supported by your downloaded copy.
+This README describes the behavior of [netscan.py](netscan.py) in version 2.3.0. Run `python3 netscan.py --help` to view the options supported by your downloaded copy.
 
 ## Features
 
@@ -24,7 +24,21 @@ This README describes the behavior of [netscan.py](netscan.py) in version 2.2.0.
 - MAC manufacturer lookup, OS estimates, device-type estimates, and basic service banners
 - Search, filtering, sorting, single-device rescanning, and editable aliases
 - CSV and JSON exports with state, timing, and completion information
-- Large-scan warnings and confirmation
+- Large-scan warnings and confirmation, plus a confirmation for public (non-private) address ranges
+- Headless `--no-tui` mode for scripts and cron, with exit codes and automatic JSON/CSV export
+
+## What's new in 2.3.0
+
+- **Headless mode:** `--no-tui` (alias `--headless`) scans without the interactive interface, prints progress to stderr and a device summary to stdout, writes `--json`/`--csv` exports, and exits. Exit status: `0` complete, `1` scan or export error, `2` invalid or refused options, `130` cancelled with Ctrl+C (partial results are still printed and exported). Running the interactive interface without a terminal now prints a clear message instead of a curses error.
+- **`--csv`:** export CSV automatically after the scan, like `--json`.
+- **No silent fallback subnet:** if the local subnet cannot be detected, PyNetScan now stops and asks for `--network` rather than scanning the hard-coded `192.168.1.0/24`.
+- **Public-range confirmation:** targets outside private, loopback, link-local and CGNAT (`100.64.0.0/10`) space need confirmation in the TUI, or `--allow-public` in headless mode.
+- **Faster scans of firewalled hosts:** unanswered (filtered) ports no longer raise a host's adaptive timeout. A retry of an individual probe still backs off, so slow links are handled.
+- **Faster discovery:** when ICMP gets no reply, all TCP discovery ports for an address are probed at once and the first answer wins. Discovery probes are not retried. An empty address now costs about one timeout instead of up to ~30 seconds.
+- **Reliable reverse DNS:** PTR lookups use `/etc/hosts` and then the nameservers from `/etc/resolv.conf` directly over UDP, without background threads. Lookups that get no reply are reported as a warning instead of silently leaving devices unnamed.
+- **CSV formula protection:** device-supplied text that starts with `=`, `+`, `-`, `@`, tab or carriage return is prefixed with `'` in CSV exports so spreadsheets do not run it as a formula. Exports are written atomically.
+- **Better device types:** device-type keywords match whole words, so “Panasonic” is no longer a NAS and “MediaTek” no longer a media device. Game consoles are recognized.
+- **Packaging and tests:** `pyproject.toml` makes `pip install .` provide a `netscan` command (the script still runs standalone), and a pytest suite runs in GitHub Actions on Python 3.9–3.13.
 
 ## What's new in 2.2.0
 
@@ -59,6 +73,13 @@ Check the version:
 
 ```bash
 python3 netscan.py --version
+```
+
+Or install it with pip from a clone of the repository, which provides a `netscan` command (add `[mdns]` for optional mDNS support):
+
+```bash
+pip install .            # or: pip install '.[mdns]'
+netscan --version
 ```
 
 ## Requirements
@@ -114,7 +135,7 @@ Specify a target and profile to skip that menu:
 ./netscan.py --network 192.168.50.0/24 --profile standard
 ```
 
-PyNetScan attempts to detect the local subnet when `--network` is omitted. If detection fails, it uses the configured fallback subnet in the script. Specify `--network` when the target must be unambiguous.
+PyNetScan attempts to detect the local subnet when `--network` is omitted. If detection fails, it stops and asks for `--network`; it never guesses a network. Specify `--network` when the target must be unambiguous.
 
 A single address can be selected with `/32`:
 
@@ -122,7 +143,15 @@ A single address can be selected with `/32`:
 ./netscan.py --network 192.168.50.12/32 --ports 22,443
 ```
 
-**This release is interactive.** `--no-menu` skips the startup menu, and `--json` enables an initial automatic export; neither provides a headless scan-and-exit mode.
+### Headless mode
+
+`--no-tui` runs the scan without the interactive interface and exits. Without `--profile` or `--ports` it uses the Standard profile. Progress goes to stderr; a summary of responsive devices goes to stdout:
+
+```bash
+./netscan.py --no-tui --network 192.168.50.0/24 --profile quick --json --csv --output scans/office
+```
+
+Ctrl+C cancels and keeps partial results (a second Ctrl+C aborts). Large scans need `--force` and public ranges need `--allow-public`, because there is no prompt to confirm them. Exit status: `0` complete, `1` scan or export error, `2` invalid or refused options, `130` cancelled.
 
 ## Scan profiles
 
@@ -292,7 +321,7 @@ With no community option, a selected port 161 probe is skipped and marked `unsup
 
 The shared worker pool distributes work across active hosts. The default host limit is 200 and the requested global port-concurrency limit is 800. Available file descriptors may cause PyNetScan to reduce concurrency and show a warning. Concurrency limits are not a guarantee of a particular scan speed.
 
-Timing adapts by default, starting at 0.5 seconds and using response measurements within a 0.1–2.0 second adaptive range. By default, a no-response probe can be retried once. Explicit refusals, local errors, and positive replies are not retried.
+Timing adapts by default, starting at 0.5 seconds and using response measurements within a 0.1–2.0 second adaptive range. Unanswered (filtered) ports do not raise a host's timeout. By default, a no-response port probe can be retried once, with a longer timeout for the retry; discovery probes are not retried. Explicit refusals, local errors, and positive replies are not retried.
 
 Use a fixed per-attempt timeout, a probe-rate cap, and one retry:
 
@@ -367,8 +396,9 @@ usage: netscan.py [-h] [-n NETWORK]
                   [--max-rate MAX_RATE] [--max-retries MAX_RETRIES]
                   [--no-adaptive-timeout] [--snmp-community-env VARIABLE]
                   [--no-dns] [--no-mdns] [--no-ssdp] [--banners]
-                  [--no-web-identification] [--output OUTPUT] [--json]
-                  [--force] [--no-menu] [--update-oui] [--no-oui] [--version]
+                  [--no-web-identification] [--output OUTPUT] [--json] [--csv]
+                  [--no-tui] [--force] [--allow-public] [--no-menu]
+                  [--update-oui] [--no-oui] [--version]
 
 PyNetScan - standalone Linux network scanner with a TUI
 
@@ -419,7 +449,13 @@ options:
                         Standard/Deep)
   --output OUTPUT       Preferred export filename or base path
   --json                Automatically export JSON after scanning
+  --csv                 Automatically export CSV after scanning
+  --no-tui, --headless  Run without the interactive interface: print progress
+                        to stderr and a summary to stdout, then exit (for
+                        scripts and cron)
   --force               Skip large-scan confirmation
+  --allow-public        Allow targets outside private/link-local/CGNAT ranges
+                        without confirmation
   --no-menu             Use the standard profile without a startup menu
   --update-oui          Force an IEEE OUI database refresh
   --no-oui              Disable manufacturer lookups
@@ -589,14 +625,14 @@ mkdir -p scans
 
 Pressing `e` writes `scans/office-network.csv`; pressing `j` writes `scans/office-network.json`.
 
-**`--output` by itself does not trigger an export.** Add `--json` to automatically export after the initial scan, then remain in the TUI:
+**`--output` by itself does not trigger an export.** Add `--json` and/or `--csv` to automatically export after the initial scan, then remain in the TUI:
 
 ```bash
 mkdir -p scans
 ./netscan.py --profile standard --output scans/office-network.json --json
 ```
 
-Exports write to the selected path and can replace an existing file. Use distinct paths to retain older reports. Even default timestamped names can collide if exports of the same type occur within one second.
+Exports are written atomically to the selected path and can replace an existing file. In CSV exports, cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'` so spreadsheets treat them as text. Use distinct paths to retain older reports. Even default timestamped names can collide if exports of the same type occur within one second.
 
 ### CSV
 
@@ -620,7 +656,7 @@ The compatibility field `open_udp_ports` contains verified UDP responders; it is
 
 PyNetScan estimates scan work and warns about large address ranges or high attempt counts. The estimate includes discovery and retry work; optional web identification is a separately bounded stage. A full TCP scan across all usable addresses in a `/24` can exceed 16 million initial port checks before retries.
 
-`--force` bypasses confirmation; it does not reduce the traffic or authorize the scan. Prefer a small target range and selected ports while validating settings.
+Targets outside private, loopback, link-local and CGNAT address space also require confirmation (`--allow-public` skips it). `--force` bypasses the large-scan confirmation; it does not reduce the traffic or authorize the scan. Prefer a small target range and selected ports while validating settings.
 
 ## Detection limitations
 
@@ -644,7 +680,7 @@ Review markers identify services worth inspecting, not verified vulnerabilities,
 
 ### Scope and operation
 
-This release supports IPv4 on Linux, requires an interactive terminal, and does not include saved-baseline loading, comprehensive certificate assessment, or guaranteed interface binding for every type of traffic.
+This release supports IPv4 on Linux and does not include saved-baseline loading, comprehensive certificate assessment, or guaranteed interface binding for every type of traffic.
 
 ## Authorized use
 

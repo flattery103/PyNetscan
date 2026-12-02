@@ -29,7 +29,9 @@ import shutil
 import socket
 import ssl
 import struct
+import signal
 import subprocess
+import sys
 import textwrap
 import time
 import urllib.request
@@ -42,7 +44,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 # VERSION / CONFIG
 # ============================================================
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 APP_NAME = "PyNetScan"
 
 AUTO_DETECT_SUBNET = True
@@ -335,6 +337,8 @@ class ScanOptions:
     enable_oui: bool = True
     output: Optional[str] = None
     auto_json: bool = False
+    auto_csv: bool = False
+    allow_public: bool = False
     discovery_ports: Optional[List[int]] = None
     skip_discovery: bool = False
     max_rate: float = 0.0
@@ -396,7 +400,7 @@ def parse_ports_list(value: str) -> List[int]:
     return sorted(ports)
 
 
-def parse_args():
+def parse_args(argv: Optional[Sequence[str]] = None):
     parser = argparse.ArgumentParser(
         description="PyNetScan - standalone Linux network scanner with a TUI"
     )
@@ -450,12 +454,18 @@ def parse_args():
                         help="Disable HTTP identity/redirect requests (automatic for Standard/Deep)")
     parser.add_argument("--output", help="Preferred export filename or base path")
     parser.add_argument("--json", action="store_true", help="Automatically export JSON after scanning")
+    parser.add_argument("--csv", action="store_true", help="Automatically export CSV after scanning")
+    parser.add_argument("--no-tui", "--headless", dest="no_tui", action="store_true",
+                        help="Run without the interactive interface: print progress to stderr and a "
+                             "summary to stdout, then exit (for scripts and cron)")
     parser.add_argument("--force", action="store_true", help="Skip large-scan confirmation")
+    parser.add_argument("--allow-public", action="store_true",
+                        help="Allow targets outside private/link-local/CGNAT ranges without confirmation")
     parser.add_argument("--no-menu", action="store_true", help="Use the standard profile without a startup menu")
     parser.add_argument("--update-oui", action="store_true", help="Force an IEEE OUI database refresh")
     parser.add_argument("--no-oui", action="store_true", help="Disable manufacturer lookups")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
         parser.error("--timeout must be a finite number greater than zero")
@@ -1469,10 +1479,20 @@ class ProbeController:
             timing[2] += 1
             if timing[2] >= 4:
                 timing[3] = min(MAX_ADAPTIVE_TIMEOUT, max(MIN_ADAPTIVE_TIMEOUT, timing[0] + 4 * timing[1]))
-        elif result.state == "no_response":
-            timing[3] = min(MAX_ADAPTIVE_TIMEOUT, max(self.options.tcp_timeout, timing[3] * 2))
+        # A no_response is deliberately not fed back into the per-host timeout.
+        # Filtered/dropped ports are normal on firewalled hosts; letting each drop
+        # double the timeout made every later probe on that host wait the maximum.
+        # Slow links are handled by the per-attempt backoff in probe() instead.
 
-    async def probe(self, ip: str, port: int, protocol: str = "tcp", record=None) -> ProbeResult:
+    def attempt_timeout(self, ip: str, protocol: str, retry: int) -> float:
+        """Base timeout for the first attempt; each retry of one probe backs off."""
+        timeout = self.timeout_for(ip, protocol)
+        if retry and self.options.adaptive_timeout:
+            timeout = min(MAX_ADAPTIVE_TIMEOUT, max(timeout, self.options.tcp_timeout) * (2 ** retry))
+        return timeout
+
+    async def probe(self, ip: str, port: int, protocol: str = "tcp", record=None,
+                    max_retries: Optional[int] = None) -> ProbeResult:
         if protocol == "udp" and port == 161 and not self.options.snmp_community:
             self.warn("UDP 161 skipped: use --snmp-community-env for an explicitly authorized SNMPv2c read-only probe")
             result = ProbeResult("unsupported", "No explicit SNMP community; no datagram was sent", attempts=0)
@@ -1481,7 +1501,8 @@ class ProbeController:
             return result
         attempts = 0
         result = ProbeResult("not_scanned", attempts=0)
-        for retry in range(self.options.max_retries + 1):
+        retries = self.options.max_retries if max_retries is None else max_retries
+        for retry in range(retries + 1):
             if self.cancel_event.is_set():
                 break
             async with self.semaphore:
@@ -1493,7 +1514,7 @@ class ProbeController:
                 await self.rate_limiter.wait()
                 if self.cancel_event.is_set():
                     break
-                timeout = self.timeout_for(ip, protocol)
+                timeout = self.attempt_timeout(ip, protocol, retry)
                 attempts += 1
                 self.progress["wire_attempts"] = int(self.progress.get("wire_attempts", 0)) + 1
                 if retry:
@@ -1538,16 +1559,34 @@ async def hybrid_ping(
     alive, ttl, method = await icmp_ping(ip, use_raw_icmp, options.tcp_timeout)
     if alive:
         return DiscoveryResult(True, ttl, method, "responsive")
+    if controller and controller.cancel_event.is_set():
+        return DiscoveryResult(False, outcome="not_scanned")
+
+    # Probe every discovery port at once and stop at the first answer. Any one
+    # accept/refusal proves responsiveness, so sequential probes with retries
+    # only multiplied the cost of each empty address. The shared semaphore in
+    # the controller still bounds total concurrency.
+    async def check(port: int) -> Tuple[int, ProbeResult]:
+        if controller:
+            return port, await controller.probe(ip, port, max_retries=0)
+        return port, await tcp_connect(ip, port, port_semaphore, options.tcp_timeout)
+
+    tasks = [asyncio.create_task(check(port)) for port in effective_discovery_ports(options)]
     errors = False
-    for port in effective_discovery_ports(options):
-        if controller and controller.cancel_event.is_set():
-            return DiscoveryResult(False, outcome="not_scanned")
-        result = (await controller.probe(ip, port) if controller else
-                  await tcp_connect(ip, port, port_semaphore, options.tcp_timeout))
-        if result.state in {"open", "refused"}:
-            evidence = "accepted" if result.state == "open" else "refused; possible intermediary"
-            return DiscoveryResult(True, None, f"TCP/{port} ({evidence})", "responsive")
-        errors = errors or result.state == "error"
+    try:
+        for finished in asyncio.as_completed(tasks):
+            port, result = await finished
+            if result.state in {"open", "refused"}:
+                evidence = "accepted" if result.state == "open" else "refused; possible intermediary"
+                return DiscoveryResult(True, None, f"TCP/{port} ({evidence})", "responsive")
+            errors = errors or result.state == "error"
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if controller and controller.cancel_event.is_set():
+        return DiscoveryResult(False, outcome="not_scanned")
     return DiscoveryResult(False, outcome="error" if errors else "no_response")
 
 
@@ -1592,13 +1631,165 @@ def background_call(function, *args) -> asyncio.Future:
     return future
 
 
-async def reverse_dns(ip: str, timeout: float = 0.8) -> str:
-    def lookup() -> str:
-        return socket.gethostbyaddr(ip)[0]
+RESOLV_CONF = "/etc/resolv.conf"
+HOSTS_FILE = "/etc/hosts"
+
+
+def system_nameservers(path: str = RESOLV_CONF) -> List[str]:
+    """IPv4 nameservers from resolv.conf, in order, at most three (as libc uses)."""
+    servers: List[str] = []
     try:
-        return await asyncio.wait_for(background_call(lookup), timeout=timeout)
-    except (OSError, RuntimeError, asyncio.TimeoutError):
+        with open(path, encoding="utf-8", errors="replace") as file_handle:
+            for line in file_handle:
+                parts = line.split("#", 1)[0].split(";", 1)[0].split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    try:
+                        address = ipaddress.ip_address(parts[1])
+                    except ValueError:
+                        continue
+                    if address.version == 4 and str(address) not in servers:
+                        servers.append(str(address))
+    except OSError:
+        pass
+    return servers[:3]
+
+
+def hosts_file_names(path: str = HOSTS_FILE) -> Dict[str, str]:
+    """First hostname for each IPv4 address in /etc/hosts."""
+    names: Dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as file_handle:
+            for line in file_handle:
+                parts = line.split("#", 1)[0].split()
+                if len(parts) >= 2:
+                    try:
+                        address = ipaddress.ip_address(parts[0])
+                    except ValueError:
+                        continue
+                    if address.version == 4:
+                        names.setdefault(str(address), parts[1])
+    except OSError:
+        pass
+    return names
+
+
+def ptr_query_name(ip: str) -> bytes:
+    return b".".join(reversed(ip.encode("ascii").split(b"."))) + b".in-addr.arpa"
+
+
+def build_ptr_query(ip: str, transaction_id: bytes) -> bytes:
+    question = b"".join(bytes([len(label)]) + label for label in ptr_query_name(ip).split(b".")) + b"\x00"
+    # Standard query, recursion desired, one question, type PTR (12), class IN.
+    return transaction_id + bytes.fromhex("01000001000000000000") + question + b"\x00\x0c\x00\x01"
+
+
+def parse_ptr_response(data: bytes, ip: str, transaction_id: bytes) -> Optional[str]:
+    """Return the PTR name, "" for a valid answer without one, or None if invalid."""
+    if len(data) < 12 or data[:2] != transaction_id:
+        return None
+    flags, questions, answers = struct.unpack("!HHH", data[2:8])
+    if not flags & 0x8000 or questions != 1 or answers > 64:
+        return None
+    name, offset = dns_name(data, 12)
+    if name != ptr_query_name(ip).lower() or offset + 4 > len(data):
+        return None
+    if struct.unpack("!HH", data[offset:offset + 4]) != (12, 1):
+        return None
+    offset += 4
+    if flags & 0x000F:  # NXDOMAIN/SERVFAIL etc.: a valid reply with no name.
+        return ""
+    for _ in range(answers):
+        _, offset = dns_name(data, offset)
+        if offset + 10 > len(data):
+            return None
+        rtype, rclass, _, size = struct.unpack("!HHIH", data[offset:offset + 10])
+        offset += 10
+        if offset + size > len(data):
+            return None
+        if rtype == 12 and rclass == 1:
+            target, _ = dns_name(data, offset)
+            text = clean_identity_text(target.decode("ascii", "replace"), 253)
+            return text
+        offset += size
+    return ""
+
+
+async def ptr_lookup(ip: str, nameserver: str, timeout: float) -> Optional[str]:
+    """One PTR query over UDP. None means no valid reply (timeout or error)."""
+    transaction_id = secrets.token_bytes(2)
+    query = build_ptr_query(ip, transaction_id)
+    dns_socket = None
+    try:
+        dns_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dns_socket.setblocking(False)
+        dns_socket.connect((nameserver, 53))
+        loop = asyncio.get_running_loop()
+        await asyncio.wait_for(loop.sock_sendall(dns_socket, query), timeout)
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            data = await asyncio.wait_for(loop.sock_recv(dns_socket, 4096), deadline - loop.time())
+            try:
+                result = parse_ptr_response(data, ip, transaction_id)
+            except (ValueError, struct.error, IndexError):
+                continue
+            if result is not None:
+                return result
+    except (OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        if dns_socket is not None:
+            dns_socket.close()
+    return None
+
+
+class ReverseResolver:
+    """Asynchronous reverse DNS that never ties up threads on a slow resolver.
+
+    /etc/hosts is checked first, then the IPv4 nameservers in resolv.conf over
+    UDP. Without a usable nameserver it falls back to the system resolver in a
+    bounded background thread. Timeouts are counted so they can be reported.
+    """
+    def __init__(self, timeout: float = 0.8, nameservers: Optional[List[str]] = None,
+                 hosts: Optional[Dict[str, str]] = None):
+        self.timeout = timeout
+        self.nameservers = system_nameservers() if nameservers is None else nameservers
+        self.hosts = hosts_file_names() if hosts is None else hosts
+        self.timeouts = 0
+        self.unavailable = 0
+
+    async def lookup(self, ip: str) -> str:
+        if self.hosts.get(ip):
+            return self.hosts[ip]
+        if self.nameservers:
+            for nameserver in self.nameservers[:2]:
+                result = await ptr_lookup(ip, nameserver, self.timeout)
+                if result is not None:
+                    return result or "-"
+            self.timeouts += 1
+            return "-"
+        try:
+            return await asyncio.wait_for(background_call(lambda: socket.gethostbyaddr(ip)[0]), timeout=self.timeout)
+        except asyncio.TimeoutError:
+            self.timeouts += 1
+        except RuntimeError:
+            self.unavailable += 1
+        except OSError:
+            pass
         return "-"
+
+    def warning(self) -> Optional[str]:
+        problems = []
+        if self.timeouts:
+            problems.append(f"{self.timeouts} lookup(s) got no reply")
+        if self.unavailable:
+            problems.append(f"{self.unavailable} lookup(s) skipped because the resolver was busy")
+        return ("Reverse DNS incomplete: " + "; ".join(problems) +
+                "; affected devices may show no hostname") if problems else None
+
+
+async def reverse_dns(ip: str, timeout: float = 0.8, resolver: Optional[ReverseResolver] = None) -> str:
+    resolver = resolver or ReverseResolver(timeout)
+    return await resolver.lookup(ip)
 
 
 async def netbios_name(ip: str) -> str:
@@ -1659,12 +1850,13 @@ def pick_pretty_name(
 async def resolve_name(
     ip: str, mdns_hostnames: Dict[str, Set[str]], aliases: Dict[str, str],
     manufacturer: str, ssdp_meta_lines: Sequence[str], enable_dns: bool,
+    resolver: Optional[ReverseResolver] = None,
 ) -> str:
     if aliases.get(ip) or mdns_hostnames.get(ip):
         return pick_pretty_name(ip, aliases, mdns_hostnames, None, "-", "-", manufacturer)
     tasks = [asyncio.create_task(netbios_name(ip))]
     if enable_dns:
-        tasks.append(asyncio.create_task(reverse_dns(ip)))
+        tasks.append(asyncio.create_task(reverse_dns(ip, resolver=resolver)))
     try:
         values = await asyncio.gather(*tasks)
         return pick_pretty_name(ip, aliases, mdns_hostnames, ssdp_friendly_name(ssdp_meta_lines),
@@ -1879,23 +2071,29 @@ def classify_device(
     tcp = set(tcp_ports)
     udp = set(udp_ports)
 
-    if tcp.intersection({515, 631, 9100}) or any(word in text for word in ("printer", "jetdirect", "epson", "brother")):
+    def mentions(*words: str) -> bool:
+        # Whole words only: "Panasonic" must not match "nas", nor "MediaTek" "media".
+        return re.search(r"\b(?:" + "|".join(re.escape(word) for word in words) + r")\b", text) is not None
+
+    if tcp.intersection({515, 631, 9100}) or mentions("printer", "jetdirect", "epson", "brother"):
         return "Printer"
-    if 554 in tcp and any(word in text for word in ("camera", "hikvision", "axis", "dahua")):
+    if 554 in tcp and mentions("camera", "hikvision", "axis", "dahua"):
         return "Camera"
-    if any(word in text for word in ("access point", "wireless", "unifi ap", "ruckus", "aruba ap")):
+    if mentions("nintendo", "playstation", "xbox"):
+        return "Game console"
+    if mentions("access point", "wireless", "unifi ap", "ruckus", "aruba ap"):
         return "Wireless AP"
-    if any(word in text for word in ("switch", "cisco", "meraki", "juniper", "arista", "netgear")) and not tcp.intersection({445, 3389}):
+    if mentions("switch", "cisco", "meraki", "juniper", "arista", "netgear") and not tcp.intersection({445, 3389}):
         return "Network device"
-    if any(word in text for word in ("router", "firewall", "gateway", "pfsense", "fortinet", "sonicwall", "mikrotik")):
+    if mentions("router", "firewall", "gateway", "pfsense", "fortinet", "sonicwall", "mikrotik"):
         return "Router/Firewall"
-    if any(word in text for word in ("synology", "qnap", "nas")) or (tcp.intersection({445, 2049}) and 22 in tcp):
+    if mentions("synology", "qnap", "nas") or (tcp.intersection({445, 2049}) and 22 in tcp):
         return "NAS/File server"
     if 3389 in tcp or (445 in tcp and os_guess == "Windows"):
         return "Windows computer"
     if 22 in tcp and os_guess in ("Linux/Unix", "Network/Unix"):
         return "Linux/Unix host"
-    if 1900 in udp or any(word in text for word in ("roku", "chromecast", "smart tv", "media")):
+    if 1900 in udp or mentions("roku", "chromecast", "smart tv", "media"):
         return "Media/IoT device"
     if tcp.intersection({80, 443, 8080, 8443}) and not tcp.intersection({22, 445, 3389}):
         return "Web appliance"
@@ -2712,6 +2910,7 @@ async def scan_subnet(options: ScanOptions, progress: Dict[str, object], cancel_
 
         progress.update(stage="Identifying devices", done=0, total=max(1, len(hosts)))
         host_iterator = iter(hosts.values())
+        resolver = ReverseResolver() if options.enable_dns else None
         banner_semaphore = asyncio.Semaphore(min(controller.concurrency, 100))
         web_semaphore = asyncio.Semaphore(min(controller.concurrency, 16))
 
@@ -2724,7 +2923,8 @@ async def scan_subnet(options: ScanOptions, progress: Dict[str, object], cancel_
                 if host.reachability != "responsive":
                     progress["done"] = int(progress["done"]) + 1
                     continue
-                host.name = await resolve_name(host.ip, mdns_h, aliases, host.manufacturer, host.ssdp_meta, options.enable_dns)
+                host.name = await resolve_name(host.ip, mdns_h, aliases, host.manufacturer, host.ssdp_meta,
+                                               options.enable_dns, resolver)
                 set_name_metadata(host, aliases, mdns_h)
                 if cancel_event.is_set():
                     return
@@ -2743,6 +2943,8 @@ async def scan_subnet(options: ScanOptions, progress: Dict[str, object], cancel_
         if not cancel_event.is_set():
             count = min(options.host_concurrency, controller.concurrency, 100, len(hosts))
             await run_tasks_until_cancel([asyncio.create_task(identify_worker()) for _ in range(count)], cancel_event)
+        if resolver is not None and resolver.warning():
+            controller.warn(resolver.warning())
     except asyncio.CancelledError:
         cancel_event.set()
     except Exception as exc:
@@ -2960,55 +3162,98 @@ def port_state_text(results: PortResults, requested: int) -> str:
     return " | ".join(states) or ("not requested" if not requested else "not scanned")
 
 
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value: object) -> object:
+    """Neutralize spreadsheet formulas in device-supplied text (CSV injection).
+
+    Titles, banners and advertised names come from the scanned devices. A value
+    such as =HYPERLINK(...) would otherwise run as a formula when the CSV is
+    opened in a spreadsheet. A lone "-" placeholder and plain numbers are kept.
+    """
+    if not isinstance(value, str) or not value.startswith(CSV_FORMULA_PREFIXES):
+        return value
+    if value == "-" or re.fullmatch(r"-[0-9]+(?:\.[0-9]+)?", value):
+        return value
+    return "'" + value
+
+
+class _SafeCSVWriter:
+    def __init__(self, writer):
+        self.writer = writer
+
+    def writerow(self, row: Sequence[object]) -> None:
+        self.writer.writerow([csv_safe(value) for value in row])
+
+
+def write_atomically(path: str, write, newline: Optional[str] = None) -> None:
+    """Write to a temporary file in the same directory, then rename into place."""
+    directory = os.path.dirname(os.path.abspath(path))
+    temp_file = os.path.join(directory, f".{os.path.basename(path)}.{secrets.token_hex(6)}.tmp")
+    try:
+        with open(temp_file, "x", newline=newline, encoding="utf-8") as file_handle:
+            write(file_handle)
+        os.replace(temp_file, path)
+    finally:
+        try:
+            os.unlink(temp_file)
+        except FileNotFoundError:
+            pass
+
+
 def export_csv(report: ScanReport, options: ScanOptions) -> str:
     path = export_path(report, options, "csv")
-    with open(path, "w", newline="", encoding="utf-8") as file_handle:
-        writer = csv.writer(file_handle)
-        writer.writerow([
-            "IP", "Status", "Changes", "Name", "Device Type", "MAC", "Manufacturer",
-            "OS Guess", "Discovery", "TCP Ports", "UDP Responded", "Review Items",
-            "Banners", "mDNS Names", "mDNS Services", "SSDP Locations", "SSDP Metadata",
-            "Reachability", "Last Seen", "Host Scan Completed", "Host Scan Cancelled", "Discovery Complete", "TCP Complete", "UDP Complete",
-            "Identification Complete", "TCP Requested", "UDP Requested",
-            "TCP Probe States", "UDP Probe States", "Last-known TCP", "Last-known UDP",
-            "TCP Probe Details", "UDP Probe Details",
-            "Name Source", "Name Inferred", "Resolved Name", "Vendor Inference",
-            "Identification Evidence", "Web Identification Status", "Web Observations",
-            "Manufacturer Lookup Status", "Manufacturer Source",
-        ])
-        for host in sorted(report.hosts.values(), key=lambda item: tuple(map(int, item.ip.split(".")))):
-            writer.writerow([
-                host.ip,
-                host.status,
-                " | ".join(host.changes),
-                host.name,
-                host.device_type,
-                host.mac,
-                host.manufacturer,
-                host.os_guess,
-                host.discovery_method,
-                ",".join(map(str, host.open_tcp_ports)),
-                ",".join(map(str, host.open_udp_ports)),
-                " | ".join(host.review_items),
-                " | ".join(f"{key}: {value}" for key, value in host.banners.items()),
-                " | ".join(host.mdns_names),
-                " | ".join(host.mdns_services),
-                " | ".join(host.ssdp_locations),
-                " | ".join(host.ssdp_meta),
-                host.reachability, host.last_seen or "", host.scan_completed_at or "", host.scan_cancelled, host.discovery_complete,
-                host.tcp_complete, host.udp_complete, host.identification_complete,
-                host.tcp_requested, host.udp_requested,
-                port_state_text(host.tcp_results, host.tcp_requested),
-                port_state_text(host.udp_results, host.udp_requested),
-                compact_ranges(host.last_known_tcp_ports), compact_ranges(host.last_known_udp_ports),
-                " | ".join(f"{port}: {text}" for port, text in sorted(host.tcp_results.details.items())),
-                " | ".join(f"{port}: {text}" for port, text in sorted(host.udp_results.details.items())),
-                host.name_source, host.name_is_inferred, host.resolved_name, host.vendor_guess,
-                " | ".join(host.identification_evidence), host.web_identification_status,
-                json.dumps(host.web_observations, ensure_ascii=True),
-                host.manufacturer_lookup_status, host.manufacturer_source,
-            ])
+    write_atomically(path, lambda file_handle: _write_csv(file_handle, report), newline="")
     return path
+
+
+def _write_csv(file_handle, report: ScanReport) -> None:
+    writer = _SafeCSVWriter(csv.writer(file_handle))
+    writer.writerow([
+        "IP", "Status", "Changes", "Name", "Device Type", "MAC", "Manufacturer",
+        "OS Guess", "Discovery", "TCP Ports", "UDP Responded", "Review Items",
+        "Banners", "mDNS Names", "mDNS Services", "SSDP Locations", "SSDP Metadata",
+        "Reachability", "Last Seen", "Host Scan Completed", "Host Scan Cancelled", "Discovery Complete", "TCP Complete", "UDP Complete",
+        "Identification Complete", "TCP Requested", "UDP Requested",
+        "TCP Probe States", "UDP Probe States", "Last-known TCP", "Last-known UDP",
+        "TCP Probe Details", "UDP Probe Details",
+        "Name Source", "Name Inferred", "Resolved Name", "Vendor Inference",
+        "Identification Evidence", "Web Identification Status", "Web Observations",
+        "Manufacturer Lookup Status", "Manufacturer Source",
+    ])
+    for host in sorted(report.hosts.values(), key=lambda item: tuple(map(int, item.ip.split(".")))):
+        writer.writerow([
+            host.ip,
+            host.status,
+            " | ".join(host.changes),
+            host.name,
+            host.device_type,
+            host.mac,
+            host.manufacturer,
+            host.os_guess,
+            host.discovery_method,
+            ",".join(map(str, host.open_tcp_ports)),
+            ",".join(map(str, host.open_udp_ports)),
+            " | ".join(host.review_items),
+            " | ".join(f"{key}: {value}" for key, value in host.banners.items()),
+            " | ".join(host.mdns_names),
+            " | ".join(host.mdns_services),
+            " | ".join(host.ssdp_locations),
+            " | ".join(host.ssdp_meta),
+            host.reachability, host.last_seen or "", host.scan_completed_at or "", host.scan_cancelled, host.discovery_complete,
+            host.tcp_complete, host.udp_complete, host.identification_complete,
+            host.tcp_requested, host.udp_requested,
+            port_state_text(host.tcp_results, host.tcp_requested),
+            port_state_text(host.udp_results, host.udp_requested),
+            compact_ranges(host.last_known_tcp_ports), compact_ranges(host.last_known_udp_ports),
+            " | ".join(f"{port}: {text}" for port, text in sorted(host.tcp_results.details.items())),
+            " | ".join(f"{port}: {text}" for port, text in sorted(host.udp_results.details.items())),
+            host.name_source, host.name_is_inferred, host.resolved_name, host.vendor_guess,
+            " | ".join(host.identification_evidence), host.web_identification_status,
+            json.dumps(host.web_observations, ensure_ascii=True),
+            host.manufacturer_lookup_status, host.manufacturer_source,
+        ])
 
 
 def export_json(report: ScanReport, options: ScanOptions) -> str:
@@ -3041,8 +3286,7 @@ def export_json(report: ScanReport, options: ScanOptions) -> str:
             for host in sorted(report.hosts.values(), key=lambda item: tuple(map(int, item.ip.split("."))))
         ],
     }
-    with open(path, "w", encoding="utf-8") as file_handle:
-        json.dump(payload, file_handle, indent=2)
+    write_atomically(path, lambda file_handle: json.dump(payload, file_handle, indent=2))
     return path
 
 # ============================================================
@@ -3173,13 +3417,56 @@ def show_message(stdscr, title: str, message: str) -> None:
     stdscr.timeout(100)
 
 
-def confirm_large_scan(stdscr, network: ipaddress.IPv4Network, options: ScanOptions) -> bool:
-    hosts = usable_host_count(network)
-    discovery_attempts = 0 if options.skip_discovery else hosts * len(effective_discovery_ports(options))
-    port_attempts = hosts * (len(options.tcp_ports) + len(options.udp_ports))
-    attempts = (discovery_attempts + port_attempts) * (options.max_retries + 1)
+LOCAL_SCOPE_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"),)  # CGNAT / Tailscale-style
 
-    if options.force or (hosts <= LARGE_HOST_THRESHOLD and attempts <= LARGE_ATTEMPT_THRESHOLD):
+
+def is_local_network(network: ipaddress.IPv4Network) -> bool:
+    """True for private, loopback, link-local and shared (CGNAT) address space."""
+    return bool(network.is_private or network.is_loopback or network.is_link_local
+                or any(network.subnet_of(scope) for scope in LOCAL_SCOPE_NETWORKS))
+
+
+def scan_size(network: ipaddress.IPv4Network, options: ScanOptions) -> Tuple[int, int]:
+    """(usable addresses, worst-case TCP/UDP attempts including discovery and retries)."""
+    hosts = usable_host_count(network)
+    # Discovery probes are not retried; port probes may be.
+    discovery_attempts = 0 if options.skip_discovery else hosts * len(effective_discovery_ports(options))
+    port_attempts = hosts * (len(options.tcp_ports) + len(options.udp_ports)) * (options.max_retries + 1)
+    return hosts, discovery_attempts + port_attempts
+
+
+def is_large_scan(network: ipaddress.IPv4Network, options: ScanOptions) -> bool:
+    hosts, attempts = scan_size(network, options)
+    return hosts > LARGE_HOST_THRESHOLD or attempts > LARGE_ATTEMPT_THRESHOLD
+
+
+def public_target_message(network: ipaddress.IPv4Network) -> str:
+    return (f"{network} is not a private, link-local or CGNAT range. Scanning networks you do not "
+            "own or administer may be illegal or against your provider's terms. Check the target for typos.")
+
+
+def confirm_public_target(stdscr, network: ipaddress.IPv4Network, options: ScanOptions) -> bool:
+    if options.allow_public or is_local_network(network):
+        return True
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    safe_addstr(stdscr, 0, 0, "Public address range", curses.A_BOLD)
+    row = 2
+    for line in textwrap.wrap(public_target_message(network), max(20, width - 2)):
+        safe_addstr(stdscr, row, 0, line)
+        row += 1
+    safe_addstr(stdscr, row + 1, 0, "Press y to scan it anyway or any other key to cancel. (--allow-public skips this.)")
+    stdscr.refresh()
+    stdscr.nodelay(False)
+    key = stdscr.getch()
+    stdscr.timeout(100)
+    return key in (ord("y"), ord("Y"))
+
+
+def confirm_large_scan(stdscr, network: ipaddress.IPv4Network, options: ScanOptions) -> bool:
+    hosts, attempts = scan_size(network, options)
+
+    if options.force or not is_large_scan(network, options):
         return True
 
     stdscr.erase()
@@ -3529,7 +3816,7 @@ def show_help(stdscr, report: ScanReport) -> None:
         "Discovery behavior",
         "  Directly connected networks use ARP when raw socket permission is available.",
         "  Without raw permission, or on routed networks, every target is probed with",
-        "  ICMP and selected TCP discovery ports. Accepted and explicitly refused TCP",
+        "  ICMP, then all selected TCP discovery ports at once. Accepted and explicitly refused TCP",
         "  connections are responsiveness evidence (a firewall may generate refusals).",
         "  --discovery-ports chooses discovery ports; --skip-discovery scans every target.",
         "  TCP-only discovery does not invent a TTL,",
@@ -3563,8 +3850,10 @@ def show_help(stdscr, report: ScanReport) -> None:
         "  A fair worker pool shares the global connection budget across active hosts.",
         "  --max-rate limits TCP/UDP probe starts, including discovery and retries.",
         "  ARP, ICMP, multicast and enrichment are not included in that rate ceiling.",
-        "  --max-retries sets no-response retries (default 1); errors/refusals are not retried.",
+        "  --max-retries sets no-response retries for port probes (default 1); errors/refusals",
+        "  are not retried. Discovery probes each target's discovery ports in parallel, once.",
         "  Timing adapts to measured responses unless --timeout or --no-adaptive-timeout is set.",
+        "  Unanswered (filtered) ports do not slow the host down; only a retry waits longer.",
         "",
         "Result symbols",
         "  + new   * changed   - not observed   ? incomplete/unscanned   E error",
@@ -3680,6 +3969,9 @@ def build_scan_options(args, stdscr) -> ScanOptions:
     elif args.no_menu:
         profile = "standard"
         tcp_ports = list(STANDARD_TCP_PORTS)
+    elif stdscr is None:
+        profile = "standard"
+        tcp_ports = list(STANDARD_TCP_PORTS)
     else:
         profile, custom_ports = choose_profile(stdscr)
         tcp_ports = custom_ports if custom_ports is not None else ports_for_profile(profile)
@@ -3689,7 +3981,14 @@ def build_scan_options(args, stdscr) -> ScanOptions:
     if args.network:
         subnet = str(ipaddress.ip_network(args.network, strict=False))
     elif AUTO_DETECT_SUBNET:
-        subnet = detect_local_subnet(args.interface) or CUSTOM_SUBNETS[0]
+        detected = detect_local_subnet(args.interface)
+        if not detected:
+            # Never fall back to a hard-coded network: in a container, VPN or
+            # unfamiliar LAN it could belong to someone else.
+            raise ValueError("Could not detect the local subnet"
+                             + (f" on {args.interface}" if args.interface else "")
+                             + ". Specify the target with --network, for example --network 192.168.1.0/24")
+        subnet = detected
     else:
         subnet = CUSTOM_SUBNETS[0]
 
@@ -3717,6 +4016,8 @@ def build_scan_options(args, stdscr) -> ScanOptions:
         enable_oui=not args.no_oui,
         output=args.output,
         auto_json=args.json,
+        auto_csv=args.csv,
+        allow_public=args.allow_public,
         discovery_ports=parse_ports_list(args.discovery_ports) if args.discovery_ports is not None else None,
         skip_discovery=args.skip_discovery,
         max_rate=args.max_rate,
@@ -3733,6 +4034,9 @@ def run_full_scan(
     previous: Optional[ScanReport],
 ) -> Optional[ScanReport]:
     network = ipaddress.ip_network(options.subnet, strict=False)
+    if not confirm_public_target(stdscr, network, options):
+        return None
+    options.allow_public = True  # Confirmed once; refreshes and rescans do not ask again.
     if not confirm_large_scan(stdscr, network, options):
         return None
     report = run_scan_ui(stdscr, event_loop, options)
@@ -3760,12 +4064,15 @@ def main(stdscr, args) -> None:
         message = ""
         if report.cancelled:
             message = "Scan cancelled; displaying partial results"
-        if options.auto_json:
-            try:
-                path = export_json(report, options)
-                message = f"JSON exported to {path}"
-            except OSError as exc:
-                message = f"JSON export failed: {exc}"
+        exported = []
+        for enabled, label, exporter in ((options.auto_json, "JSON", export_json), (options.auto_csv, "CSV", export_csv)):
+            if enabled:
+                try:
+                    exported.append(f"{label} exported to {exporter(report, options)}")
+                except OSError as exc:
+                    exported.append(f"{label} export failed: {exc}")
+        if exported:
+            message = "; ".join(exported)
 
         index = 0
         top = 0
@@ -3941,10 +4248,140 @@ def main(stdscr, args) -> None:
         event_loop.close()
 
 
-if __name__ == "__main__":
-    cli_args = parse_args()
+# ============================================================
+# HEADLESS MODE
+# ============================================================
+
+def terminal_safe(value: object, limit: int = 200) -> str:
+    """Device-supplied text must not carry terminal escape sequences to stdout."""
+    text = "".join(char if char.isprintable() else "?" for char in str(value))
+    return text[:limit]
+
+
+def summary_lines(report: ScanReport) -> List[str]:
+    responsive = [host for host in report.hosts.values() if host.reachability == "responsive"]
+    responsive.sort(key=lambda host: ip_sort_key(host.ip))
+    state = "cancelled (partial results)" if report.cancelled else "complete"
+    lines = [f"{APP_NAME} {VERSION}: {report.subnet}, profile {report.profile}, {state} in "
+             f"{format_duration(report.elapsed_seconds)}; {len(responsive)} responsive device(s)"]
+    if responsive:
+        lines.append(f"{'S':1} {'IP':15} {'Name':28} {'MAC':17} {'Manufacturer':24} {'Type':18} Ports")
+    for host in responsive:
+        marker = "!" if host.review_items else {"ERROR": "E", "PARTIAL": "?"}.get(host.status, " ")
+        name = ("~ " if host.name_is_inferred else "") + host.name
+        lines.append(f"{marker:1} {host.ip:15} {terminal_safe(name, 28):28} {host.mac:17} "
+                     f"{terminal_safe(host.manufacturer, 24):24} {terminal_safe(host.device_type, 18):18} "
+                     f"{terminal_safe(compact_port_text(host, 12), 120)}")
+    return lines
+
+
+async def _report_progress(progress: Dict[str, object], interactive: bool) -> None:
+    last_stage = None
+    while True:
+        stage = str(progress.get("stage", ""))
+        done, total = int(progress.get("done", 0)), max(1, int(progress.get("total", 1)))
+        if interactive:
+            sys.stderr.write(f"\r\x1b[K{stage}: {done:,}/{total:,} ({min(1.0, done / total) * 100:5.1f}%)")
+            sys.stderr.flush()
+        elif stage != last_stage:
+            sys.stderr.write(f"{stage}\n")
+            sys.stderr.flush()
+        last_stage = stage
+        await asyncio.sleep(0.5)
+
+
+def run_headless(args) -> int:
+    """Scan without curses. Exit status: 0 complete, 1 error, 2 refused/invalid, 130 cancelled."""
     try:
-        curses.wrapper(main, cli_args)
+        options = build_scan_options(args, None)
+    except ValueError as exc:
+        print(f"netscan: error: {exc}", file=sys.stderr)
+        return 2
+    network = ipaddress.ip_network(options.subnet, strict=False)
+    if not options.allow_public and not is_local_network(network):
+        print(f"netscan: refusing to scan: {public_target_message(network)} Add --allow-public to proceed.",
+              file=sys.stderr)
+        return 2
+    if not options.force and is_large_scan(network, options):
+        hosts, attempts = scan_size(network, options)
+        print(f"netscan: refusing large scan without --force: {hosts:,} addresses, up to {attempts:,} "
+              "TCP/UDP attempts including discovery and retries", file=sys.stderr)
+        return 2
+
+    event_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(event_loop)
+    cancel_event = asyncio.Event()
+    progress: Dict[str, object] = {"stage": "Starting", "done": 0, "total": 1, "warnings": []}
+    interactive = sys.stderr.isatty()
+
+    def interrupt() -> None:
+        if not cancel_event.is_set():
+            cancel_event.set()
+            sys.stderr.write("\nCancelling; keeping partial results (Ctrl+C again to abort)\n")
+        else:
+            raise KeyboardInterrupt
+
+    signal_installed = False
+    try:
+        try:
+            event_loop.add_signal_handler(signal.SIGINT, interrupt)
+            signal_installed = True
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+        reporter = event_loop.create_task(_report_progress(progress, interactive))
+        try:
+            report = event_loop.run_until_complete(scan_subnet(options, progress, cancel_event))
+        finally:
+            reporter.cancel()
+            event_loop.run_until_complete(asyncio.gather(reporter, return_exceptions=True))
+            if interactive:
+                sys.stderr.write("\r\x1b[K")
+    except KeyboardInterrupt:
+        print("netscan: aborted", file=sys.stderr)
+        return 130
+    finally:
+        if signal_installed:
+            event_loop.remove_signal_handler(signal.SIGINT)
+        pending = asyncio.all_tasks(event_loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            event_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        event_loop.close()
+
+    for warning in report.warnings:
+        print(f"warning: {terminal_safe(warning, 500)}", file=sys.stderr)
+    print("\n".join(summary_lines(report)))
+    status = 0
+    for enabled, label, exporter in ((options.auto_json, "JSON", export_json), (options.auto_csv, "CSV", export_csv)):
+        if enabled:
+            try:
+                print(f"{label} exported to {exporter(report, options)}", file=sys.stderr)
+            except OSError as exc:
+                print(f"netscan: {label} export failed: {exc}", file=sys.stderr)
+                status = 1
+    if report.cancelled:
+        return 130
+    if report.settings.get("scan_error"):
+        return 1
+    return status
+
+
+def cli(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.no_tui:
+        return run_headless(args)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("netscan: the interactive interface needs a terminal; use --no-tui for scripts, "
+              "cron or redirected output", file=sys.stderr)
+        return 2
+    try:
+        curses.wrapper(main, args)
     except KeyboardInterrupt:
         pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
 
